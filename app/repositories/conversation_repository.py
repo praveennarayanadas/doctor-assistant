@@ -46,8 +46,24 @@ class ConversationRepository(BaseRepository):
                 )
             )
             .order_by(Conversation.updated_at.desc())
+            .limit(1)
         )
 
+        result = await self.session.execute(stmt)
+        return result.scalars().first()
+
+    async def find_for_patient(
+        self,
+        conversation_id: uuid.UUID,
+        patient_id: int,
+    ) -> Conversation | None:
+        """Find a conversation owned by the patient."""
+        stmt = select(Conversation).where(
+            and_(
+                Conversation.conversation_id == conversation_id,
+                Conversation.patient_id == patient_id,
+            )
+        )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -90,7 +106,22 @@ class MessageRepository(BaseRepository):
         )
 
         result = await self.session.execute(stmt)
-        return result.scalars().all()
+        return list(result.scalars().all())
+
+    async def find_recent(
+        self,
+        conversation_id: uuid.UUID,
+        limit: int = 10,
+    ) -> list[Message]:
+        """Return the newest messages, oldest first."""
+        stmt = (
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return list(reversed(result.scalars().all()))
 
     async def add_message(
         self,

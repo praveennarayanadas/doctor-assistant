@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from app.schemas.database import Appointment, AppointmentStatus, SlotStatus
+from app.exceptions import AppointmentNotFoundError, ConfirmationRequiredError
+from app.schemas.database import Appointment, AppointmentStatus, OutboxEvent, SlotStatus
 
 if TYPE_CHECKING:
     from app.infrastructure.unit_of_work import UnitOfWork
@@ -24,11 +25,11 @@ class CancelAppointment:
         *,
         confirmation: bool,
         reason_code: str | None = None,
+        actor_subject: str = "patient",
     ) -> Appointment:
         """Cancel an appointment for a patient."""
-        msg = "Confirmation is required to cancel an appointment"
         if not confirmation:
-            raise ValueError(msg)
+            raise ConfirmationRequiredError("Confirmation is required to cancel an appointment")
 
         appointment = await self._get_and_validate_ownership(
             appointment_id=appointment_id,
@@ -38,6 +39,7 @@ class CancelAppointment:
         if appointment.status == AppointmentStatus.CANCELLED:
             return appointment
 
+        previous_status = appointment.status.value
         appointment.status = AppointmentStatus.CANCELLED
         appointment.cancelled_at = datetime.now(tz=UTC)
         appointment.reason_code = reason_code
@@ -53,6 +55,13 @@ class CancelAppointment:
             self.uow.slots.session.add(slot)
 
         await self.uow.appointments.session.flush()
+        await self.uow.audit.log_audit_event(
+            appointment_id=appointment.appointment_id,
+            actor_subject=actor_subject,
+            action="cancelled",
+            old_values={"status": previous_status, "slot_id": appointment.slot_id},
+            new_values={"status": AppointmentStatus.CANCELLED.value, "reason_code": reason_code},
+        )
 
         await self._add_outbox_event(
             event_type="appointment_cancelled",
@@ -83,10 +92,7 @@ class CancelAppointment:
         appointment = result.scalar_one_or_none()
 
         if not appointment:
-            from app.exceptions import AppointmentNotFoundError
-
-            msg = "Appointment not found"
-            raise AppointmentNotFoundError(msg)
+            raise AppointmentNotFoundError("Appointment not found")
 
         return appointment
 
@@ -97,12 +103,10 @@ class CancelAppointment:
         reason_code: str | None = None,
     ) -> None:
         """Add an outbox event for notification."""
-        from app.schemas.database import OutboxEvent
-
         event = OutboxEvent(
             event_type=event_type,
             aggregate_type="appointment",
-            aggregate_id=appointment.appointment_id,
+            aggregate_id=str(appointment.appointment_id),
             payload={
                 "appointment_id": appointment.appointment_id,
                 "patient_id": appointment.patient_id,

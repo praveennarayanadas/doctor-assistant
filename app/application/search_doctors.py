@@ -19,12 +19,14 @@ class SearchDoctors:
         self,
         specialty: str,
         location_id: int | None = None,
+        consultation_mode: str | None = None,
         limit: int = 10,
     ) -> list[Doctor]:
-        """Search for doctors by specialty and optional location."""
+        """Search for doctors by specialty, location, and consultation mode."""
         return await self.uow.doctors.find_by_specialty_and_location(
             specialty=specialty,
             location_id=location_id,
+            consultation_mode=consultation_mode,
             limit=limit,
         )
 

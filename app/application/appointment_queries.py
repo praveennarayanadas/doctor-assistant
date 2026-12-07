@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -22,7 +21,7 @@ class GetPatientAppointments:
         limit: int = 10,
     ) -> list[Appointment]:
         """Get appointments for a patient."""
-        return await self.uow.appointments.find_active_by_patient(patient_id)
+        return await self.uow.appointments.find_by_patient(patient_id, limit=limit)
 
 
 class GetPatientUpcomingAppointments:
@@ -36,18 +35,5 @@ class GetPatientUpcomingAppointments:
         patient_id: int,
         limit: int = 10,
     ) -> list[Appointment]:
-        """Get confirmed appointments for a patient."""
-        stmt = (
-            "SELECT * FROM appointments "
-            "WHERE patient_id = :patient_id "
-            "AND status = 'confirmed' "
-            "AND scheduled_at > :now "
-            "ORDER BY scheduled_at ASC "
-            "LIMIT :limit"
-        )
-
-        result = await self.uow.appointments.session.execute(
-            stmt,
-            {"patient_id": patient_id, "now": datetime.now(datetime.UTC), "limit": limit},
-        )
-        return result.fetchall()
+        """Get the patient's most recent appointments."""
+        return await self.uow.appointments.find_by_patient(patient_id, limit=limit)

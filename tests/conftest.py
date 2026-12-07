@@ -3,6 +3,17 @@
 from __future__ import annotations
 
 import os
+
+os.environ.setdefault(
+    "DATABASE_URL",
+    "postgresql+asyncpg://app:postgres_dev_password@localhost:5432/doctor_assistant",
+)
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
+os.environ.setdefault("OPENAI_API_KEY", "test-key")
+os.environ.setdefault("JWT_SECRET", "test-secret-value-ok")
+os.environ.setdefault("JWT_ISSUER", "doctor-assistant-local")
+os.environ.setdefault("JWT_AUDIENCE", "doctor-assistant-api")
+
 import sys
 from datetime import datetime
 from typing import Any

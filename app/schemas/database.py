@@ -79,13 +79,28 @@ class Base(AsyncAttrs, DeclarativeBase):
     pass
 
 
+def enum_values(enum_cls: type) -> list[str]:
+    """Persist StrEnum values, not member names."""
+    return [member.value for member in enum_cls]
+
+
+def stored_enum(enum_cls: type, *, length: int = 20) -> Enum:
+    """Store an enum as a varchar of its values."""
+    return Enum(
+        enum_cls,
+        native_enum=False,
+        length=length,
+        values_callable=enum_values,
+    )
+
+
 # Association table for doctor-location-mode
 doctor_location_modes = Table(
     "doctor_location_modes",
     Base.metadata,
     Column("doctor_id", BigInteger, ForeignKey("doctors.doctor_id"), primary_key=True),
     Column("location_id", BigInteger, ForeignKey("clinic_locations.location_id"), primary_key=True),
-    Column("mode", Enum(ConsultationMode), primary_key=True),
+    Column("mode", stored_enum(ConsultationMode), primary_key=True),
 )
 
 
@@ -97,7 +112,8 @@ class Patient(Base):
     patient_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     identity_subject: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     full_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    email: Mapped[str | None] = mapped_column(String(320))
+    email: Mapped[str | None] = mapped_column(String(320), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     mobile: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="active")
     created_at: Mapped[datetime] = mapped_column(
@@ -158,12 +174,12 @@ class DoctorSlot(Base):
         BigInteger, ForeignKey("clinic_locations.location_id")
     )
     mode: Mapped[ConsultationMode] = mapped_column(
-        Enum(ConsultationMode), server_default="in_person", nullable=False
+        stored_enum(ConsultationMode), server_default="in_person", nullable=False
     )
     start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[SlotStatus] = mapped_column(
-        Enum(SlotStatus), server_default="available", nullable=False
+        stored_enum(SlotStatus), server_default="available", nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -193,7 +209,7 @@ class Appointment(Base):
         BigInteger, ForeignKey("doctor_slots.slot_id"), nullable=False
     )
     status: Mapped[AppointmentStatus] = mapped_column(
-        Enum(AppointmentStatus), server_default="confirmed", nullable=False
+        stored_enum(AppointmentStatus), server_default="confirmed", nullable=False
     )
     idempotency_key: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), nullable=False)
     request_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
@@ -258,7 +274,7 @@ class Message(Base):
         ForeignKey("conversations.conversation_id", ondelete="CASCADE"),
         nullable=False,
     )
-    role: Mapped[MessageRole] = mapped_column(Enum(MessageRole), nullable=False)
+    role: Mapped[MessageRole] = mapped_column(stored_enum(MessageRole), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     provider_response_id: Mapped[str | None] = mapped_column(String(255))
     token_count: Mapped[int | None] = mapped_column(Integer)

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>City Care appointments</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <section id="login-view" class="login-view">
+      <form id="login-form" class="login-card">
+        <p class="eyebrow">City Care Hospital</p>
+        <h1>Book a visit</h1>
+        <p class="lede">Sign in to find a doctor and confirm a time. The assistant cannot book until you confirm.</p>
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" value="patient@example.com" required />
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" value="patient-dev" required />
+        <button type="submit">Sign in</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </section>
+
+    <div id="app-view" class="app-view hidden">
+      <aside class="sidebar">
+        <div class="brand">
+          <p class="eyebrow">City Care</p>
+          <strong id="patient-name">Patient</strong>
+        </div>
+        <button id="new-chat" type="button">New chat</button>
+        <h2>Chats</h2>
+        <ul id="conversation-list"></ul>
+        <h2>Appointments</h2>
+        <ul id="appointment-list"></ul>
+        <button id="sign-out" type="button" class="ghost">Sign out</button>
+      </aside>
+      <main class="chat">
+        <header class="chat-header">
+          <h1>Appointment assistant</h1>
+          <p>Ask for a specialty, then confirm a slot. Booking happens only after you press confirm.</p>
+          <div class="quick-actions">
+            <button type="button" data-specialty="Cardiology">Cardiology times</button>
+            <button type="button" data-specialty="Orthopedics">Orthopedics times</button>
+            <button type="button" data-specialty="General Medicine">General medicine times</button>
+          </div>
+        </header>
+        <div id="transcript" class="transcript" aria-live="polite"></div>
+        <form id="composer" class="composer">
+          <label class="sr-only" for="message">Message</label>
+          <textarea id="message" rows="2" placeholder="Find a cardiologist at City Care Hospital, or use Speak" required></textarea>
+          <div class="composer-actions">
+            <button id="voice-input" type="button" aria-pressed="false" aria-label="Start voice input">Speak</button>
+            <button type="submit">Send</button>
+          </div>
+          <p id="voice-status" class="voice-status" aria-live="polite"></p>
+        </form>
+      </main>
+    </div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

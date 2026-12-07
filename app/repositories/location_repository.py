@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 
 from app.repositories.base import BaseRepository
 from app.schemas.database import ClinicLocation
@@ -12,6 +12,17 @@ class LocationRepository(BaseRepository):
     """Repository for ClinicLocation operations."""
 
     model = ClinicLocation
+
+    async def find_by_name(self, name: str) -> ClinicLocation | None:
+        """Find an active clinic by case-insensitive name."""
+        stmt = select(ClinicLocation).where(
+            and_(
+                func.lower(ClinicLocation.name) == name.strip().lower(),
+                ClinicLocation.active.is_(True),
+            )
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
 
     async def find_active(self) -> list[ClinicLocation]:
         """Find all active clinic locations."""

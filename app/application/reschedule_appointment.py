@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from app.schemas.database import Appointment, AppointmentStatus, DoctorSlot, SlotStatus
+from app.exceptions import (
+    AppointmentNotFoundError,
+    ConfirmationRequiredError,
+    SlotNotFoundError,
+    SlotUnavailableError,
+    ValidationError,
+)
+from app.schemas.database import Appointment, AppointmentStatus, DoctorSlot, OutboxEvent, SlotStatus
 
 if TYPE_CHECKING:
     from app.infrastructure.unit_of_work import UnitOfWork
@@ -23,56 +30,65 @@ class RescheduleAppointment:
         patient_id: int,
         *,
         confirmation: bool,
+        actor_subject: str = "patient",
     ) -> Appointment:
-        """Reschedule an appointment to a new slot."""
+        """Move an appointment to a new slot in one transaction."""
         if not confirmation:
-            msg = "Confirmation is required to reschedule an appointment"
-            raise ValueError(msg)
+            raise ConfirmationRequiredError(
+                "Confirmation is required to reschedule an appointment"
+            )
 
         appointment = await self._get_and_validate_ownership(
             appointment_id=appointment_id,
             patient_id=patient_id,
         )
 
-        if appointment.status == AppointmentStatus.CANCELLED:
-            from app.exceptions import AppointmentNotFoundError
+        if appointment.status != AppointmentStatus.CONFIRMED:
+            raise ValidationError(
+                "Only a confirmed appointment can be rescheduled",
+                code="APPOINTMENT_NOT_ACTIVE",
+            )
 
-            msg = "Cannot reschedule a cancelled appointment"
-            raise AppointmentNotFoundError(msg)
+        if appointment.slot_id == new_slot_id:
+            return appointment
 
-        old_slot = None
-        if appointment.slot_id:
-            old_slot = await self.uow.slots.find_by_id(appointment.slot_id)
+        old_slot_id = appointment.slot_id
+        new_slot = await self._lock_available_slot(new_slot_id)
+        if new_slot.doctor_id != appointment.doctor_id:
+            raise ValidationError(
+                "The new slot must belong to the same doctor",
+                code="SLOT_DOCTOR_MISMATCH",
+            )
 
-        new_slot = await self._validate_new_slot(new_slot_id)
-
-        if new_slot.status != SlotStatus.AVAILABLE:
-            from app.exceptions import SlotUnavailableError
-
-            msg = "Selected slot is no longer available"
-            raise SlotUnavailableError(msg)
-
-        if old_slot:
+        old_slot = await self.uow.slots.find_by_id(old_slot_id)
+        if old_slot is not None:
             old_slot.status = SlotStatus.AVAILABLE
-
         new_slot.status = SlotStatus.BOOKED
-
         appointment.slot_id = new_slot_id
 
-        self.uow.appointments.session.add(appointment)
-        if old_slot:
-            self.uow.slots.session.add(old_slot)
-        self.uow.slots.session.add(new_slot)
-
         await self.uow.appointments.session.flush()
-
-        await self._add_outbox_event(
-            event_type="appointment_rescheduled",
-            old_slot_id=old_slot.slot_id if old_slot else None,
-            new_slot_id=new_slot.slot_id,
-            appointment=appointment,
+        await self.uow.audit.log_audit_event(
+            appointment_id=appointment.appointment_id,
+            actor_subject=actor_subject,
+            action="rescheduled",
+            old_values={"slot_id": old_slot_id},
+            new_values={"slot_id": new_slot_id, "status": appointment.status.value},
         )
-
+        self.uow.outbox.session.add(
+            OutboxEvent(
+                event_type="appointment_rescheduled",
+                aggregate_type="appointment",
+                aggregate_id=str(appointment.appointment_id),
+                payload={
+                    "appointment_id": appointment.appointment_id,
+                    "patient_id": appointment.patient_id,
+                    "doctor_id": appointment.doctor_id,
+                    "old_slot_id": old_slot_id,
+                    "new_slot_id": new_slot_id,
+                },
+                published_at=None,
+            )
+        )
         return appointment
 
     async def _get_and_validate_ownership(
@@ -91,48 +107,21 @@ class RescheduleAppointment:
             )
             .with_for_update()
         )
-
         result = await self.uow.appointments.session.execute(stmt)
-        return result.scalar_one_or_none()
+        appointment = result.scalar_one_or_none()
+        if appointment is None:
+            raise AppointmentNotFoundError("Appointment not found")
+        return appointment
 
-    async def _validate_new_slot(self, slot_id: int) -> DoctorSlot:
-        """Validate and get the new slot."""
+    async def _lock_available_slot(self, slot_id: int) -> DoctorSlot:
+        """Lock a slot and require it to be available."""
         from sqlalchemy import select
 
         stmt = select(DoctorSlot).where(DoctorSlot.slot_id == slot_id).with_for_update()
-
         result = await self.uow.slots.session.execute(stmt)
         slot = result.scalar_one_or_none()
-
-        if not slot:
-            from app.exceptions import AppointmentNotFoundError
-
-            msg = "Invalid slot ID"
-            raise AppointmentNotFoundError(msg)
-
+        if slot is None:
+            raise SlotNotFoundError("Slot not found")
+        if slot.status != SlotStatus.AVAILABLE:
+            raise SlotUnavailableError("Selected slot is no longer available")
         return slot
-
-    async def _add_outbox_event(
-        self,
-        event_type: str,
-        appointment: Appointment,
-        old_slot_id: int | None,
-        new_slot_id: int,
-    ) -> None:
-        """Add an outbox event for notification."""
-        from app.schemas.database import OutboxEvent
-
-        event = OutboxEvent(
-            event_type=event_type,
-            aggregate_type="appointment",
-            aggregate_id=appointment.appointment_id,
-            payload={
-                "appointment_id": appointment.appointment_id,
-                "patient_id": appointment.patient_id,
-                "doctor_id": appointment.doctor_id,
-                "old_slot_id": old_slot_id,
-                "new_slot_id": new_slot_id,
-            },
-            published_at=None,
-        )
-        self.uow.outbox.session.add(event)

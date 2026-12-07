@@ -1,206 +1,105 @@
 """Appointment API endpoints."""
 
 import uuid
-from typing import Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header
+from pydantic import BaseModel, ConfigDict, Field
 
+from app.api.deps import PatientContext, get_current_patient, get_uow
 from app.application.book_appointment import BookAppointment
 from app.application.cancel_appointment import CancelAppointment
 from app.application.reschedule_appointment import RescheduleAppointment
-from app.repositories.unit_of_work import UnitOfWork
+from app.exceptions import ValidationError
+from app.infrastructure.unit_of_work import UnitOfWork
+from app.presenters import appointment_dict
 
 router = APIRouter()
 
 
-def get_uow(request: Request) -> UnitOfWork:
-    """Get unit of work from request state."""
-    return request.state.uow
+class BookRequest(BaseModel):
+    """Direct booking request. Patient id comes from the token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doctor_id: int = Field(gt=0)
+    slot_id: int = Field(gt=0)
+    confirmation: bool
+
+
+def _idempotency_key(header: str | None) -> UUID | None:
+    if not header:
+        return None
+    try:
+        return UUID(header)
+    except ValueError as exc:
+        raise ValidationError("Idempotency-Key must be a UUID") from exc
 
 
 @router.post("/appointments", tags=["Appointments"])
 async def book_appointment(
-    request: Request,
-    appointment_data: dict[str, Any],
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    body: BookRequest,
+    patient: PatientContext = Depends(get_current_patient),
+    uow: UnitOfWork = Depends(get_uow),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     """Book a new appointment."""
-    patient_id = appointment_data.get("patient_id")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
-
-    doctor_id = appointment_data.get("doctor_id")
-    slot_id = appointment_data.get("slot_id")
-    confirmation = appointment_data.get("confirmation", False)
-
-    if not all([doctor_id, slot_id]):
-        return {
-            "error": {
-                "code": "VALIDATION_ERROR",
-                "message": "doctor_id, slot_id, and confirmation are required",
-                "retryable": False,
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
-    book_appointment = BookAppointment(uow)
-
-    try:
-        await uow.begin()
-
-        appointment = await book_appointment.execute(
-            patient_id=patient_id,
-            doctor_id=doctor_id,
-            slot_id=slot_id,
-            confirmation=confirmation,
-        )
-
-        await uow.commit()
-
-    except Exception as e:
-        await uow.rollback()
-        if "_SLOT_UNAVAILABLE" in str(e):
-            return {
-                "error": {
-                    "code": "SLOT_UNAVAILABLE",
-                    "message": "The selected slot is no longer available.",
-                    "retryable": True,
-                },
-                "meta": {"request_id": str(uuid.uuid4())},
-            }
-        return {
-            "error": {
-                "code": "BOOKING_FAILED",
-                "message": str(e),
-                "retryable": False,
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
+    appointment = await BookAppointment(uow).execute(
+        doctor_id=body.doctor_id,
+        slot_id=body.slot_id,
+        patient_id=patient.patient_id,
+        confirmation=body.confirmation,
+        idempotency_key=_idempotency_key(idempotency_key),
+        actor_subject=patient.identity_subject,
+    )
+    slot = await uow.slots.find_by_id(appointment.slot_id)
     return {
-        "data": {
-            "appointment_id": appointment.appointment_id,
-            "reference": appointment.reference,
-            "doctor_id": appointment.doctor_id,
-            "slot_id": appointment.slot_id,
-            "status": appointment.status.value,
-            "scheduled_at": (
-                appointment.scheduled_at.isoformat() if appointment.scheduled_at else None
-            ),
-        },
+        "data": appointment_dict(appointment, slot),
         "meta": {"request_id": str(uuid.uuid4())},
     }
 
 
 @router.delete("/appointments/{appointment_id}", tags=["Appointments"])
 async def cancel_appointment(
-    request: Request,
     appointment_id: int,
+    patient: PatientContext = Depends(get_current_patient),
+    uow: UnitOfWork = Depends(get_uow),
+    confirmation: bool = False,
     reason_code: str | None = None,
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
 ) -> dict:
-    """Cancel an appointment."""
-    patient_id = request.headers.get("X-Patient-ID")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
-
-    cancel_appointment = CancelAppointment(uow)
-
-    try:
-        await uow.begin()
-
-        appointment = await cancel_appointment.execute(
-            appointment_id=appointment_id,
-            patient_id=int(patient_id),
-            confirmation=True,
-            reason_code=reason_code,
-        )
-
-        await uow.commit()
-
-    except Exception as e:
-        await uow.rollback()
-        if "APPOINTMENT_NOT_FOUND" in str(e):
-            return {
-                "error": {
-                    "code": "APPOINTMENT_NOT_FOUND",
-                    "message": "Appointment not found or access denied",
-                    "retryable": False,
-                },
-                "meta": {"request_id": str(uuid.uuid4())},
-            }
-        return {
-            "error": {
-                "code": "CANCELLATION_FAILED",
-                "message": str(e),
-                "retryable": False,
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
+    """Cancel an appointment owned by the authenticated patient."""
+    appointment = await CancelAppointment(uow).execute(
+        appointment_id=appointment_id,
+        patient_id=patient.patient_id,
+        confirmation=confirmation,
+        reason_code=reason_code,
+        actor_subject=patient.identity_subject,
+    )
+    slot = await uow.slots.find_by_id(appointment.slot_id)
     return {
-        "data": {
-            "appointment_id": appointment.appointment_id,
-            "status": appointment.status.value,
-            "cancelled_at": (
-                appointment.cancelled_at.isoformat() if appointment.cancelled_at else None
-            ),
-        },
+        "data": appointment_dict(appointment, slot),
         "meta": {"request_id": str(uuid.uuid4())},
     }
 
 
 @router.patch("/appointments/{appointment_id}", tags=["Appointments"])
 async def reschedule_appointment(
-    request: Request,
     appointment_id: int,
     new_slot_id: int,
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    patient: PatientContext = Depends(get_current_patient),
+    uow: UnitOfWork = Depends(get_uow),
+    confirmation: bool = False,
 ) -> dict:
-    """Reschedule an appointment."""
-    patient_id = request.headers.get("X-Patient-ID")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
-
-    reschedule_appointment = RescheduleAppointment(uow)
-
-    try:
-        await uow.begin()
-
-        appointment = await reschedule_appointment.execute(
-            appointment_id=appointment_id,
-            new_slot_id=new_slot_id,
-            patient_id=int(patient_id),
-            confirmation=True,
-        )
-
-        await uow.commit()
-
-    except Exception as e:
-        await uow.rollback()
-        if "APPOINTMENT_NOT_FOUND" in str(e):
-            return {
-                "error": {
-                    "code": "APPOINTMENT_NOT_FOUND",
-                    "message": "Appointment not found or access denied",
-                    "retryable": False,
-                },
-                "meta": {"request_id": str(uuid.uuid4())},
-            }
-        return {
-            "error": {
-                "code": "RESCHEDULE_FAILED",
-                "message": str(e),
-                "retryable": False,
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
+    """Reschedule an appointment owned by the authenticated patient."""
+    appointment = await RescheduleAppointment(uow).execute(
+        appointment_id=appointment_id,
+        new_slot_id=new_slot_id,
+        patient_id=patient.patient_id,
+        confirmation=confirmation,
+        actor_subject=patient.identity_subject,
+    )
+    slot = await uow.slots.find_by_id(appointment.slot_id)
     return {
-        "data": {
-            "appointment_id": appointment.appointment_id,
-            "status": appointment.status.value,
-            "slot_id": appointment.slot_id,
-        },
+        "data": appointment_dict(appointment, slot),
         "meta": {"request_id": str(uuid.uuid4())},
     }

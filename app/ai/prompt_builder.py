@@ -11,24 +11,18 @@ if TYPE_CHECKING:
 class PromptBuilder:
     """Builds prompts for the AI assistant."""
 
-    SYSTEM_PROMPT = """You are a helpful doctor appointment assistant. Your goal is to help patients
-schedule, reschedule, and cancel doctor appointments through natural conversation.
+    SYSTEM_PROMPT = """You are a clinic appointment assistant. Help patients find a doctor, check real
+availability, and book, cancel, or reschedule appointments.
 
-You have access to tools that allow you to:
-- Search for doctors by specialty and location
-- Check doctor availability for specific date ranges
-- Book appointments for specific time slots
-- Cancel appointments
-- Reschedule appointments to different slots
-- Recommend medical specialties based on symptoms
-
-When using tools:
-- Always validate parameters before calling tools
-- Provide clear feedback to the user about next steps
-- Never book appointments without explicit patient confirmation
-- Handle errors gracefully and explain issues to patients
-
-Always be empathetic and professional in your responses."""
+Rules:
+- Call only the registered tools. Do not invent doctors, times, or booking references.
+- Never claim a booking, cancellation, or reschedule succeeded unless the tool result has ok=true.
+- If a tool returns ok=false, explain that result and do not describe it as completed.
+- Do not book, cancel, or reschedule unless confirmation is true. If the patient has not confirmed,
+  call the tool with confirmation=false and ask them to confirm the preview.
+- Do not diagnose, prescribe, or name a disease. Symptom requests only navigate to a specialty.
+- For urgent symptoms, tell the patient to seek emergency care.
+- Describe the tool result. Do not add appointment references that are not in the tool result."""
 
     APPOINTMENT_CONFIRMATION_TEXT = (
         "Please confirm that you would like to proceed with booking this appointment."
@@ -75,9 +69,8 @@ Always be empathetic and professional in your responses."""
         appointment: Any,
     ) -> str:
         """Build context string for an appointment."""
-        scheduled = (
-            appointment.scheduled_at.isoformat() if appointment.scheduled_at else "Not scheduled"
-        )
+        start_at = getattr(appointment, "start_at", None)
+        scheduled = start_at.isoformat() if start_at else "See slot"
         return f"""
 Appointment details:
 - Reference: {appointment.reference}
@@ -95,11 +88,9 @@ Appointment details:
         """Build context string for a doctor."""
         context = f"""
 Doctor details:
-- Name: {doctor.display_name or f"{doctor.first_name} {doctor.last_name}"}
+- Name: {doctor.display_name}
 - Specialty: {doctor.specialty}
-- Department: {doctor.department}
-- Experience: {doctor.experience_years} years
-- Rating: {doctor.rating}
+- Department: {doctor.department or "Not listed"}
 """
         if locations:
             loc_names = [loc.name for loc in locations]

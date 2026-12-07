@@ -39,6 +39,35 @@ class SafetyGuard:
     def __init__(self, *, strict_mode: bool = True) -> None:
         self.strict_mode = strict_mode
 
+    EMERGENCY_PATTERNS: ClassVar[list[str]] = [
+        r"chest pain",
+        r"can(?:not|'t) breathe",
+        r"difficulty breathing",
+        r"shortness of breath",
+        r"\bstroke\b",
+        r"face droop",
+        r"slurred speech",
+        r"severe bleeding",
+        r"uncontrolled bleeding",
+        r"\bunconscious\b",
+        r"not breathing",
+    ]
+
+    EMERGENCY_MESSAGE = (
+        "This may need emergency care. Contact local emergency services now, "
+        "or go to the nearest emergency department. I can help with appointments "
+        "after you are safe, and I cannot diagnose symptoms."
+    )
+
+    def emergency_message(self, content: str) -> str | None:
+        """Return a fixed escalation message for urgent symptoms."""
+        if not content:
+            return None
+        for pattern in self.EMERGENCY_PATTERNS:
+            if re.search(pattern, content, re.IGNORECASE):
+                return self.EMERGENCY_MESSAGE
+        return None
+
     def check_content_safety(self, content: str) -> bool:
         """Check if content is safe to process."""
         if not content:

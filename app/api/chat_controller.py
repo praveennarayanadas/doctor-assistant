@@ -1,86 +1,59 @@
 """Chat API endpoints."""
 
 import uuid
-from typing import Any
+from typing import Any, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.ai.openai_responses_client import OpenAIResponsesClient
-from app.application.chat_use_case import ChatUseCase
-from app.repositories.unit_of_work import UnitOfWork
+from app.api.deps import PatientContext, get_current_patient
+from app.application.chat_orchestrator import ChatOrchestrator
+from app.exceptions import ValidationError
 
 router = APIRouter()
 
 
-def get_uow(request: Request) -> UnitOfWork:
-    """Get unit of work from request state."""
-    return request.state.uow
+class ConfirmedAction(BaseModel):
+    """A button click that confirms a mutating tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: Literal["book_appointment", "cancel_appointment", "reschedule_appointment"]
+    arguments: dict[str, Any]
+
+
+class ChatRequest(BaseModel):
+    """One patient message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=4000)
+    conversation_id: UUID | None = None
+    confirmed_action: ConfirmedAction | None = None
+
+
+def _idempotency_key(header: str | None) -> UUID | None:
+    if not header:
+        return None
+    try:
+        return UUID(header)
+    except ValueError as exc:
+        raise ValidationError("Idempotency-Key must be a UUID") from exc
 
 
 @router.post("/chat", tags=["Chat"])
 async def chat_message(
-    request: Request,
-    message: dict[str, Any],
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    body: ChatRequest,
+    patient: PatientContext = Depends(get_current_patient),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     """Process a chat message and return the assistant response."""
-    patient_id = message.get("patient_id")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
-
-    content = message.get("content", "")
-    if not content:
-        raise HTTPException(status_code=400, detail="Message content is required")
-
-    chat_use_case = ChatUseCase(uow)
-    openai_client = OpenAIResponsesClient()
-
-    try:
-        await uow.begin()
-
-        conversation = await chat_use_case.get_or_create_conversation(patient_id)
-
-        await chat_use_case.add_user_message(
-            conversation_id=conversation.conversation_id,
-            content=content,
-        )
-
-        recent_messages = await chat_use_case.get_context(
-            conversation_id=conversation.conversation_id,
-            limit=10,
-        )
-
-        response_text, tool_calls = await openai_client.generate_response(
-            messages=recent_messages,
-            instruction_prompt="",
-            tools=[],
-            max_tool_rounds=5,
-        )
-
-        assistant_message = await chat_use_case.add_assistant_message(
-            conversation_id=conversation.conversation_id,
-            content=response_text,
-        )
-
-        await uow.commit()
-
-    except Exception:
-        await uow.rollback()
-        return {
-            "data": {
-                "reply": (
-                    "I'm sorry, I'm having trouble responding right now. Please try again later."
-                )
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
-    return {
-        "data": {
-            "conversation_id": str(conversation.conversation_id),
-            "message_id": str(assistant_message.message_id),
-            "reply": response_text,
-            "tool_calls": tool_calls,
-        },
-        "meta": {"request_id": str(uuid.uuid4())},
-    }
+    result = await ChatOrchestrator().handle(
+        patient,
+        body.content,
+        conversation_id=body.conversation_id,
+        confirmed_action=body.confirmed_action.model_dump() if body.confirmed_action else None,
+        idempotency_key=_idempotency_key(idempotency_key),
+    )
+    return {"data": result, "meta": {"request_id": str(uuid.uuid4())}}

@@ -3,11 +3,28 @@
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 
 from app.application.book_appointment import BookAppointment
-from app.exceptions import SlotUnavailableError
+from app.exceptions import ConfirmationRequiredError, SlotUnavailableError
+from app.schemas.database import AppointmentStatus, SlotStatus
+
+
+def _patient() -> MagicMock:
+    patient = MagicMock()
+    patient.patient_id = 1
+    patient.status = "active"
+    patient.identity_subject = "local|patient@example.com"
+    return patient
+
+
+def _doctor() -> MagicMock:
+    doctor = MagicMock()
+    doctor.doctor_id = 1
+    doctor.active = True
+    return doctor
 
 
 class TestBookAppointment:
@@ -15,10 +32,10 @@ class TestBookAppointment:
 
     @pytest.mark.asyncio
     async def test_execute_requires_confirmation(self, mock_uow) -> None:
-        """Test that booking requires confirmation."""
+        """Booking without confirmation does not reserve a slot."""
         use_case = BookAppointment(mock_uow)
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ConfirmationRequiredError):
             await use_case.execute(
                 doctor_id=1,
                 slot_id=1,
@@ -26,13 +43,13 @@ class TestBookAppointment:
                 confirmation=False,
             )
 
+        mock_uow.slots.reserve_slot.assert_not_called()
+
     @pytest.mark.asyncio
-    async def test_execute_fails_for_unavailable_slot(
-        self,
-        mock_uow,
-        booked_slot,
-    ) -> None:
-        """Test booking fails when slot is already booked."""
+    async def test_execute_fails_for_unavailable_slot(self, mock_uow, booked_slot) -> None:
+        """Booking fails when the slot cannot be reserved."""
+        mock_uow.patients.find_by_id = AsyncMock(return_value=_patient())
+        mock_uow.slots.reserve_slot = AsyncMock(return_value=None)
         mock_uow.slots.find_by_id = AsyncMock(return_value=booked_slot)
 
         use_case = BookAppointment(mock_uow)
@@ -46,14 +63,15 @@ class TestBookAppointment:
             )
 
     @pytest.mark.asyncio
-    async def test_execute_success(
-        self,
-        mock_uow,
-        available_slot,
-    ) -> None:
-        """Test successful appointment booking."""
-        mock_uow.slots.find_by_id = AsyncMock(return_value=available_slot)
+    async def test_execute_success(self, mock_uow, available_slot) -> None:
+        """A confirmed booking stores the authenticated patient's id."""
+        available_slot.status = SlotStatus.BOOKED
+        mock_uow.patients.find_by_id = AsyncMock(return_value=_patient())
+        mock_uow.doctors.find_by_id = AsyncMock(return_value=_doctor())
+        mock_uow.slots.reserve_slot = AsyncMock(return_value=available_slot)
+        mock_uow.appointments.find_by_idempotency_key = AsyncMock(return_value=None)
         mock_uow.appointments.session.flush = AsyncMock()
+        mock_uow.audit.log_audit_event = AsyncMock()
 
         use_case = BookAppointment(mock_uow)
         result = await use_case.execute(
@@ -61,48 +79,11 @@ class TestBookAppointment:
             slot_id=1,
             patient_id=1,
             confirmation=True,
+            idempotency_key=uuid4(),
         )
 
         assert result.doctor_id == 1
         assert result.slot_id == 1
         assert result.patient_id == 1
-
-
-@pytest.fixture
-def mock_uow():
-    """Create a mock UnitOfWork for testing."""
-    uow = MagicMock()
-    uow.slots = MagicMock()
-    uow.appointments = MagicMock()
-    uow.outbox = MagicMock()
-
-    uow.slots.find_by_id = AsyncMock()
-    uow.slots.reserve_slot = AsyncMock()
-    uow.slots.session = MagicMock()
-    uow.appointments.session = MagicMock()
-    uow.outbox.session = MagicMock()
-
-    uow.commit = AsyncMock()
-    return uow
-
-
-@pytest.fixture
-def available_slot():
-    """Create an available slot mock."""
-    mock = MagicMock()
-    mock.slot_id = 1
-    mock.status = "available"
-    mock.start_at = MagicMock()
-    mock.doctor_id = 1
-    mock.consultation_mode = "in_person"
-    mock.location_id = 1
-    return mock
-
-
-@pytest.fixture
-def booked_slot():
-    """Create a booked slot mock."""
-    mock = MagicMock()
-    mock.slot_id = 1
-    mock.status = "booked"
-    return mock
+        assert result.status == AppointmentStatus.CONFIRMED
+        mock_uow.audit.log_audit_event.assert_awaited()

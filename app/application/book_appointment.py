@@ -7,7 +7,16 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from app.schemas.database import Appointment, AppointmentStatus, SlotStatus
+from sqlalchemy.exc import IntegrityError
+
+from app.exceptions import (
+    AppointmentNotFoundError,
+    ConfirmationRequiredError,
+    SlotNotFoundError,
+    SlotUnavailableError,
+    ValidationError,
+)
+from app.schemas.database import Appointment, AppointmentStatus, OutboxEvent
 
 if TYPE_CHECKING:
     from app.infrastructure.unit_of_work import UnitOfWork
@@ -26,30 +35,47 @@ class BookAppointment:
         patient_id: int,
         *,
         confirmation: bool,
+        idempotency_key: uuid.UUID | None = None,
+        actor_subject: str = "patient",
     ) -> Appointment:
-        """Book an appointment with a doctor for a slot."""
-        msg = "Confirmation is required to book an appointment"
+        """Book an appointment inside the caller's transaction."""
         if not confirmation:
-            raise ValueError(msg)
+            raise ConfirmationRequiredError("Confirmation is required to book an appointment")
 
-        slot = await self.uow.slots.find_by_id(slot_id)
+        patient = await self.uow.patients.find_by_id(patient_id)
+        if patient is None or patient.status != "active":
+            raise AppointmentNotFoundError("Patient not found")
 
+        if idempotency_key is not None:
+            existing = await self.uow.appointments.find_by_idempotency_key(
+                patient_id,
+                idempotency_key,
+            )
+            if existing is not None:
+                return existing
+
+        key = idempotency_key or uuid.uuid4()
+        slot = await self.uow.slots.reserve_slot(slot_id)
         if slot is None:
-            err_msg = "Slot not found"
-            from app.exceptions import AppointmentNotFoundError
+            existing_slot = await self.uow.slots.find_by_id(slot_id)
+            if existing_slot is None:
+                raise SlotNotFoundError("Slot not found")
+            raise SlotUnavailableError("Selected slot is no longer available")
 
-            raise AppointmentNotFoundError(err_msg)
+        if slot.doctor_id != doctor_id:
+            raise ValidationError(
+                "The slot does not belong to the requested doctor",
+                code="SLOT_DOCTOR_MISMATCH",
+            )
 
-        if slot.status != SlotStatus.AVAILABLE:
-            err_msg = "Selected slot is no longer available"
-            from app.exceptions import SlotUnavailableError
-
-            raise SlotUnavailableError(err_msg)
+        doctor = await self.uow.doctors.find_by_id(doctor_id)
+        if doctor is None or not doctor.active:
+            raise AppointmentNotFoundError("Doctor not found")
 
         appointment_ref = f"APT-{datetime.now(tz=UTC).year}-{uuid.uuid4().hex[:6].upper()}"
-
-        hash_input = f"{patient_id}:{slot_id}:{appointment_ref}"
-        request_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+        request_hash = hashlib.sha256(
+            f"{patient_id}:{doctor_id}:{slot_id}:{key}".encode()
+        ).hexdigest()
 
         appointment = Appointment(
             doctor_id=doctor_id,
@@ -57,42 +83,38 @@ class BookAppointment:
             patient_id=patient_id,
             reference=appointment_ref,
             status=AppointmentStatus.CONFIRMED,
-            idempotency_key=uuid.uuid4(),
+            idempotency_key=key,
             request_hash=request_hash,
         )
-
-        slot.status = SlotStatus.BOOKED
-
         self.uow.appointments.session.add(appointment)
-        self.uow.appointments.session.add(slot)
+        try:
+            await self.uow.appointments.session.flush()
+        except IntegrityError as exc:
+            raise SlotUnavailableError("Selected slot is no longer available") from exc
 
-        await self.uow.appointments.session.flush()
-
-        await self._add_outbox_event(
-            event_type="appointment_booked",
-            appointment=appointment,
-        )
-
-        return appointment
-
-    async def _add_outbox_event(
-        self,
-        event_type: str,
-        appointment: Appointment,
-    ) -> None:
-        """Add an outbox event for notification."""
-        from app.schemas.database import OutboxEvent
-
-        event = OutboxEvent(
-            event_type=event_type,
-            aggregate_type="appointment",
-            aggregate_id=appointment.appointment_id,
-            payload={
-                "appointment_id": appointment.appointment_id,
-                "patient_id": appointment.patient_id,
-                "doctor_id": appointment.doctor_id,
+        await self.uow.audit.log_audit_event(
+            appointment_id=appointment.appointment_id,
+            actor_subject=actor_subject,
+            action="booked",
+            new_values={
                 "reference": appointment.reference,
+                "doctor_id": doctor_id,
+                "slot_id": slot_id,
+                "status": AppointmentStatus.CONFIRMED.value,
             },
-            published_at=None,
         )
-        self.uow.outbox.session.add(event)
+        self.uow.outbox.session.add(
+            OutboxEvent(
+                event_type="appointment_booked",
+                aggregate_type="appointment",
+                aggregate_id=str(appointment.appointment_id),
+                payload={
+                    "appointment_id": appointment.appointment_id,
+                    "patient_id": appointment.patient_id,
+                    "doctor_id": appointment.doctor_id,
+                    "reference": appointment.reference,
+                },
+                published_at=None,
+            )
+        )
+        return appointment

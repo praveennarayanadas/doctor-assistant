@@ -2,105 +2,103 @@
 
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
 
 from app.config import settings
+from app.exceptions import APIError
 
 logger = logging.getLogger(__name__)
 
 
-class ToolCall(BaseModel):
-    """Represents a tool call from OpenAI."""
-
-    name: str
-    arguments: dict[str, Any]
-
-
 class OpenAIResponsesClient:
-    """Client for OpenAI Responses API."""
+    """Calls the Responses API and returns the raw response body."""
 
-    HTTP_SERVER_ERROR_THRESHOLD = 500
-
-    def __init__(self, timeout: int = 30, max_retries: int = 2):
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self._client = httpx.AsyncClient(
-            timeout=timeout,
-            base_url="https://api.openai.com",
-        )
+    def __init__(self, timeout: int | None = None) -> None:
+        self.timeout = timeout or settings.openai_timeout_seconds
+        self._client = httpx.AsyncClient(timeout=self.timeout, base_url="https://api.openai.com")
         self._api_key = settings.openai_api_key
 
-    async def generate_response(
+    async def create_response(
         self,
-        messages: list[dict[str, Any]],
-        instruction_prompt: str = "",
+        *,
+        instructions: str,
+        input_items: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
-        max_tool_rounds: int = 5,
-    ) -> tuple[str, list[dict[str, Any]] | None]:
-        """Generate a response from OpenAI.
-
-        Returns:
-            Tuple of (response_text, tool_calls)
-        """
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
-
-        payload = {
+        previous_response_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create one Responses API turn."""
+        payload: dict[str, Any] = {
             "model": settings.openai_model,
-            "instructions": instruction_prompt,
-            "messages": messages,
+            "input": input_items,
         }
-
+        if previous_response_id:
+            payload["previous_response_id"] = previous_response_id
+        else:
+            payload["instructions"] = instructions
         if tools:
             payload["tools"] = tools
 
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = await self._client.post(
-                    "/v1/responses",
-                    headers=headers,
-                    json=payload,
-                )
-                response.raise_for_status()
-                result = response.json()
-
-                response_text = result.get("output_text", "")
-                tool_calls = result.get("tool_calls")
-
-                return response_text, tool_calls
-
-            except httpx.HTTPStatusError as e:
-                is_server_error = e.response.status_code >= self.HTTP_SERVER_ERROR_THRESHOLD
-                if is_server_error and attempt < self.max_retries:
-                    logger.warning(
-                        f"OpenAI API error (attempt {attempt + 1}): {e.response.status_code}"
-                    )
-                    await asyncio.sleep(2**attempt)
-                    continue
-
-                logger.error(f"OpenAI API error: {e.response.status_code}")
-                raise
-
-            except Exception as e:
-                logger.error(f"Unexpected error calling OpenAI: {e}")
-                msg = "AI_PROVIDER_ERROR"
-                raise OSError(msg) from e
-
-        return "Sorry, I'm experiencing issues with the AI service.", None
+        try:
+            response = await self._client.post(
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.exception("OpenAI request failed")
+            raise APIError(
+                "The assistant is unavailable right now.",
+                code="AI_PROVIDER_ERROR",
+                status_code=502,
+                retryable=True,
+            ) from exc
+        return response.json()
 
     async def close(self) -> None:
         """Close the HTTP client."""
         await self._client.aclose()
 
-    async def __aenter__(self) -> OpenAIResponsesClient:
-        return self
 
-    async def __aexit__(self, *args) -> None:
-        await self.close()
+def response_text(payload: dict[str, Any]) -> str:
+    """Read assistant text from a Responses API payload."""
+    if payload.get("output_text"):
+        return str(payload["output_text"])
+    parts: list[str] = []
+    for item in payload.get("output") or []:
+        if item.get("type") != "message":
+            continue
+        for content in item.get("content") or []:
+            text = content.get("text")
+            if text:
+                parts.append(str(text))
+    return "\n".join(parts).strip()
+
+
+def function_calls(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return function_call items from a Responses API payload."""
+    calls = []
+    for item in payload.get("output") or []:
+        if item.get("type") == "function_call":
+            calls.append(item)
+    return calls
+
+
+def parse_call_arguments(call: dict[str, Any]) -> tuple[str, Any, str]:
+    """Return name, arguments, and call_id for a function call."""
+    name = str(call.get("name") or "")
+    call_id = str(call.get("call_id") or call.get("id") or "")
+    raw = call.get("arguments") or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            raw = None
+    return name, raw, call_id

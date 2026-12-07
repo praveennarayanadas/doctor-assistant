@@ -2,48 +2,35 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends
 
-from app.repositories.unit_of_work import UnitOfWork
+from app.api.deps import PatientContext, get_current_patient, get_uow
+from app.application.appointment_queries import GetPatientAppointments
+from app.infrastructure.unit_of_work import UnitOfWork
+from app.presenters import appointment_dict
 
 router = APIRouter()
 
 
-def get_uow(request: Request) -> UnitOfWork:
-    """Get unit of work from request state."""
-    return request.state.uow
-
-
 @router.get("/patients/me", tags=["Patients"])
 async def get_patient_profile(
-    request: Request,
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    patient: PatientContext = Depends(get_current_patient),
+    uow: UnitOfWork = Depends(get_uow),
 ) -> dict:
     """Get the authenticated patient's profile."""
-    patient_id = request.headers.get("X-Patient-ID")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
+    record = await uow.patients.find_by_id(patient.patient_id)
+    if record is None:
+        from app.exceptions import AuthenticationRequiredError
 
-    patient = await uow.patients.find_by_id(int(patient_id))
-
-    if not patient:
-        return {
-            "error": {
-                "code": "UNAUTHENTICATED",
-                "message": "Patient not found",
-                "retryable": False,
-            },
-            "meta": {"request_id": str(uuid.uuid4())},
-        }
-
+        raise AuthenticationRequiredError("Patient not found")
     return {
         "data": {
-            "patient_id": patient.patient_id,
-            "full_name": patient.full_name,
-            "email": patient.email,
-            "mobile": patient.mobile,
-            "status": patient.status,
-            "created_at": patient.created_at.isoformat() if patient.created_at else None,
+            "patient_id": record.patient_id,
+            "full_name": record.full_name,
+            "email": record.email,
+            "mobile": record.mobile,
+            "status": record.status,
+            "created_at": record.created_at.isoformat() if record.created_at else None,
         },
         "meta": {"request_id": str(uuid.uuid4())},
     }
@@ -51,38 +38,17 @@ async def get_patient_profile(
 
 @router.get("/patients/me/appointments", tags=["Patients"])
 async def get_patient_appointments(
-    request: Request,
+    patient: PatientContext = Depends(get_current_patient),
     limit: int = 10,
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    uow: UnitOfWork = Depends(get_uow),
 ) -> dict:
     """Get the authenticated patient's appointments."""
-    patient_id = request.headers.get("X-Patient-ID")
-    if not patient_id:
-        raise HTTPException(status_code=401, detail="Patient authentication required")
-
-    from app.application.appointment_queries import GetPatientAppointments
-
-    get_appointments = GetPatientAppointments(uow)
-
-    appointments = await get_appointments.execute(
-        patient_id=int(patient_id),
-        limit=limit,
-    )
-
-    appointment_list = [
-        {
-            "appointment_id": a.appointment_id,
-            "reference": a.reference,
-            "doctor_id": a.doctor_id,
-            "slot_id": a.slot_id,
-            "status": a.status.value,
-            "scheduled_at": a.scheduled_at.isoformat() if a.scheduled_at else None,
-            "cancelled_at": a.cancelled_at.isoformat() if a.cancelled_at else None,
-        }
-        for a in appointments
-    ]
-
+    appointments = await GetPatientAppointments(uow).execute(patient.patient_id, limit=limit)
+    payload = []
+    for appointment in appointments:
+        slot = await uow.slots.find_by_id(appointment.slot_id)
+        payload.append(appointment_dict(appointment, slot))
     return {
-        "data": {"appointments": appointment_list},
+        "data": {"appointments": payload},
         "meta": {"request_id": str(uuid.uuid4())},
     }
